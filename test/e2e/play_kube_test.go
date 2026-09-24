@@ -4539,6 +4539,91 @@ spec:
 		Expect(volList.OutputToString()).To(Equal(""))
 	})
 
+	DescribeTable("memory backed emptyDir init data after pod stop and start", func(infraImage string) {
+		conffile := filepath.Join(podmanTest.TempDir, "containers.conf")
+		err := os.WriteFile(conffile, fmt.Appendf(nil, "[engine]\ninfra_image=\"%s\"\n", infraImage), 0o644)
+		Expect(err).ToNot(HaveOccurred())
+		Expect(os.Setenv("CONTAINERS_CONF_OVERRIDE", conffile)).To(Succeed())
+		if IsRemote() {
+			podmanTest.RestartRemoteService()
+		}
+		podName := "test-pod"
+		initCtrName := "vol-test-init"
+		ctrName := "vol-test-ctr"
+		initCtr := getCtr(withVolumeMount("/test-emptydir", "", false), withImage(CITEST_IMAGE), withName(initCtrName), withCmd([]string{"sh", "-c", "echo shared-data > /test-emptydir/file"}), withInitCtr())
+		ctr := getCtr(withVolumeMount("/test-emptydir", "", false), withImage(CITEST_IMAGE), withName(ctrName))
+		pod := getPod(withPodName(podName), withVolume(getMemoryEmptyDirVolume()), withPodInitCtr(initCtr), withCtr(ctr))
+		err = generateKubeYaml("pod", pod, kubeYaml)
+		Expect(err).ToNot(HaveOccurred())
+
+		podmanTest.PodmanExitCleanly("kube", "play", kubeYaml)
+		data := podmanTest.PodmanExitCleanly("exec", podName+"-"+ctrName, "cat", "/test-emptydir/file")
+		Expect(data.OutputToString()).To(Equal("shared-data"))
+
+		initExists := podmanTest.Podman([]string{"container", "exists", podName + "-" + initCtrName})
+		initExists.WaitWithDefaultTimeout()
+		Expect(initExists).Should(Exit(1))
+
+		podmanTest.PodmanExitCleanly("pod", "stop", "-t", "0", podName)
+		podmanTest.PodmanExitCleanly("volume", "exists", defaultVolName)
+		podmanTest.PodmanExitCleanly("pod", "start", podName)
+
+		fsType := podmanTest.PodmanExitCleanly("exec", podName+"-"+ctrName, "stat", "-f", "-c", "%T", "/test-emptydir")
+		Expect(fsType.OutputToString()).To(Equal("tmpfs"))
+		if infraImage == "" {
+			data = podmanTest.PodmanExitCleanly("exec", podName+"-"+ctrName, "cat", "/test-emptydir/file")
+			Expect(data.OutputToString()).To(Equal("shared-data"))
+		} else {
+			// Characterize the current limitation with an image-backed infra
+			// container: the tmpfs is recreated without rerunning the init container.
+			podmanTest.PodmanExitCleanly("exec", podName+"-"+ctrName, "test", "!", "-e", "/test-emptydir/file")
+		}
+		initExists = podmanTest.Podman([]string{"container", "exists", podName + "-" + initCtrName})
+		initExists.WaitWithDefaultTimeout()
+		Expect(initExists).Should(Exit(1))
+
+		podmanTest.PodmanExitCleanly("pod", "rm", "-f", podName)
+		volList := podmanTest.PodmanExitCleanly("volume", "ls", "-q")
+		Expect(volList.OutputToString()).To(BeEmpty())
+	},
+		Entry("retains data with default infra", ""),
+		Entry("loses data with image-backed infra", INFRA_IMAGE),
+	)
+
+	DescribeTable("with PVC volume shared from init container", func(memoryBacked bool) {
+		podName := "test-pod"
+		volumeName := "init-pvc"
+		initCtrName := "vol-test-init"
+		ctrName := "vol-test-ctr"
+		volumeArgs := []string{"volume", "create"}
+		if memoryBacked {
+			volumeArgs = append(volumeArgs, "--opt", "type=tmpfs")
+		}
+		podmanTest.PodmanExitCleanly(append(volumeArgs, volumeName)...)
+
+		initCtr := getCtr(withVolumeMount("/test-pvc", "", false), withImage(CITEST_IMAGE), withName(initCtrName), withCmd([]string{"sh", "-c", "echo shared-data > /test-pvc/file"}), withInitCtr())
+		ctr := getCtr(withVolumeMount("/test-pvc", "", false), withImage(CITEST_IMAGE), withName(ctrName))
+		pod := getPod(withPodName(podName), withVolume(getPersistentVolumeClaimVolume(volumeName)), withPodInitCtr(initCtr), withCtr(ctr))
+		err = generateKubeYaml("pod", pod, kubeYaml)
+		Expect(err).ToNot(HaveOccurred())
+
+		podmanTest.PodmanExitCleanly("kube", "play", kubeYaml)
+		if memoryBacked {
+			fsType := podmanTest.PodmanExitCleanly("exec", podName+"-"+ctrName, "stat", "-f", "-c", "%T", "/test-pvc")
+			Expect(fsType.OutputToString()).To(Equal("tmpfs"))
+		}
+
+		data := podmanTest.PodmanExitCleanly("exec", podName+"-"+ctrName, "cat", "/test-pvc/file")
+		Expect(data.OutputToString()).To(Equal("shared-data"))
+
+		podmanTest.PodmanExitCleanly("pod", "rm", "-f", podName)
+		podmanTest.PodmanExitCleanly("volume", "exists", volumeName)
+		podmanTest.PodmanExitCleanly("volume", "rm", volumeName)
+	},
+		Entry("disk backed", false),
+		Entry("memory backed", true),
+	)
+
 	It("applies labels to pods", func() {
 		var numReplicas int32 = 5
 		expectedLabelKey := "key1"
